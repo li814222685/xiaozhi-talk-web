@@ -5,6 +5,8 @@ import { OpusDecoder } from "opus-decoder";
 
 export function useAudioPlayer() {
   const isPlaying = ref(false);
+  // 音频播放链路是否就绪（AudioWorklet 加载成功）
+  const isReady = ref(false);
 
   let audioContext: AudioContext | null = null;
   let playerNode: AudioWorkletNode | null = null;
@@ -19,32 +21,40 @@ export function useAudioPlayer() {
   const init = async () => {
     if (initialized) return;
 
-    decoder = new OpusDecoder({ sampleRate: 16000, channels: 1 });
-    await decoder.ready;
+    try {
+      decoder = new OpusDecoder({ sampleRate: 16000, channels: 1 });
+      await decoder.ready;
 
-    audioContext = new AudioContext({ sampleRate: 16000 });
+      audioContext = new AudioContext({ sampleRate: 16000 });
 
-    if (!audioContext.audioWorklet) {
-      console.error("[AudioPlayer] AudioWorklet 不可用，需要 HTTPS 或 localhost 环境");
-      return;
-    }
-
-    await audioContext.audioWorklet.addModule("/worklet/player-processor.js");
-    playerNode = new AudioWorkletNode(audioContext, "player-processor");
-    gainNode = audioContext.createGain();
-    gainNode.gain.value = isMuted.value ? 0 : 1;
-    playerNode.connect(gainNode);
-    gainNode.connect(audioContext.destination);
-
-    // 监听 worklet 队列播放完毕的通知
-    playerNode.port.onmessage = (e) => {
-      if (e.data?.type === "ended") {
-        isPlaying.value = false;
-        onEndedCallback?.();
+      if (!audioContext.audioWorklet) {
+        console.error("[AudioPlayer] AudioWorklet 不可用，需要 HTTPS 或 localhost 环境");
+        return;
       }
-    };
 
-    initialized = true;
+      await audioContext.audioWorklet.addModule("/worklet/player-processor.js");
+      playerNode = new AudioWorkletNode(audioContext, "player-processor");
+      gainNode = audioContext.createGain();
+      gainNode.gain.value = isMuted.value ? 0 : 1;
+      playerNode.connect(gainNode);
+      gainNode.connect(audioContext.destination);
+
+      // 监听 worklet 队列播放完毕的通知
+      playerNode.port.onmessage = (e) => {
+        if (e.data?.type === "ended") {
+          isPlaying.value = false;
+          onEndedCallback?.();
+        }
+      };
+
+      initialized = true;
+      isReady.value = true;
+    } catch (err) {
+      // 非安全上下文（HTTP IP 部署）下 AudioContext/AudioWorklet 会抛异常，
+      // 此时仅禁用音频播放，不阻断上层业务（文字对话、动画切换）
+      console.error("[AudioPlayer] 音频初始化失败，仅支持文字交互:", err);
+      isReady.value = false;
+    }
   };
 
   // 注册播放结束回调
@@ -116,5 +126,15 @@ export function useAudioPlayer() {
 
   tryOnScopeDispose(destroy);
 
-  return { isPlaying, isMuted, setMuted, init, resume, play, stop, onEnded };
+  return {
+    isPlaying,
+    isReady,
+    isMuted,
+    setMuted,
+    init,
+    resume,
+    play,
+    stop,
+    onEnded,
+  };
 }

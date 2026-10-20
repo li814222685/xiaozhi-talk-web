@@ -5,6 +5,7 @@ import { useXiaozhiWebSocket } from "./useWebSocket";
 import { useAudioRecorder } from "./useAudioRecorder";
 import { useAudioPlayer } from "./useAudioPlayer";
 import { useChatMessages } from "./useChatMessages";
+import { useTtsSynthesis } from "./useTtsSynthesis";
 import type { ServerMessage } from "@/types/messages";
 
 export function useVoiceChat() {
@@ -18,13 +19,15 @@ export function useVoiceChat() {
   const recorder = useAudioRecorder();
   const player = useAudioPlayer();
   const chat = useChatMessages();
+  const tts = useTtsSynthesis(ws);
 
-  const isDev = import.meta.env.DEV;
   const getWsUrl = () => {
+    // 优先使用用户自定义地址（ws:// 或 wss:// 均可），留空走同源代理
     const saved = localStorage.getItem("xiaozhi_ws_url");
     if (saved) return saved;
-    if (isDev) return "/xiaozhi/v1/";
-    return "ws://192.168.112.254:8989/xiaozhi/v1/";
+    // 开发走 Vite 代理，生产走 nginx 反代：同源 wss 避免 HTTPS 页面
+    // 发起明文 ws:// 被浏览器按混合内容（Mixed Content）拦截
+    return "/xiaozhi/v1/";
   };
 
   // 服务端消息路由：根据 type 分发到对应处理逻辑
@@ -62,6 +65,11 @@ export function useVoiceChat() {
         } else if (msg.state === "stop") {
           ttsFinished = true;
           chat.finishAssistantMessage();
+          // 音频链路不可用（如 HTTP IP 部署下 AudioWorklet 受限）时，
+          // onEnded 回调永远不会触发，需超时兜底恢复闭嘴状态
+          if (!player.isReady.value) {
+            scheduleEndTimeout();
+          }
         } else if (msg.state === "sentence_start" && msg.text) {
           if (chat.hasCurrentAssistant()) {
             chat.appendToAssistant(msg.text);
@@ -138,10 +146,25 @@ export function useVoiceChat() {
     ws.sendText(text.trim());
   };
 
+  // 播放结束超时兜底：tts stop 后无新音频，1.5s 内恢复闭嘴状态
+  const scheduleEndTimeout = () => {
+    if (endedTimer) {
+      clearTimeout(endedTimer);
+    }
+    endedTimer = setTimeout(() => {
+      isPlaying.value = false;
+      endedTimer = null;
+    }, 1500);
+  };
+
   // 初始化：注册消息监听、初始化播放器、建立 WebSocket 连接
   const init = async () => {
     ws.onMessage(handleMessage);
-    await player.init();
+    // 音频初始化失败（如 HTTP 部署下 AudioWorklet 受限）不能阻断
+    // WebSocket 连接，否则没有音频帧流入，动画永远不会切换
+    await player.init().catch((err) => {
+      console.warn("[VoiceChat] 音频初始化失败，仅支持文字对话:", err);
+    });
     // 音频队列播放完毕时判断是否恢复状态
     player.onEnded(() => {
       if (ttsFinished) {
@@ -150,9 +173,7 @@ export function useVoiceChat() {
         ws.startListen("auto");
       } else {
         // 未收到 tts stop，启动超时兜底（1.5s 内无新音频则恢复）
-        endedTimer = setTimeout(() => {
-          isPlaying.value = false;
-        }, 1500);
+        scheduleEndTimeout();
       }
     });
     ws.connect(getWsUrl());
@@ -185,5 +206,7 @@ export function useVoiceChat() {
     handleSendText,
     // 调试用：直接向 WS 发送原始字符串，不进对话列表
     sendRaw: ws.send,
+    // 调试台 TTS 合成：发送 speak 请求并录制音频流为 WAV
+    tts,
   };
 }

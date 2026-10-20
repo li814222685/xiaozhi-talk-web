@@ -60,8 +60,16 @@
     <div class="main-wrapper">
       <aside class="avatar-aside">
         <div class="avatar-container">
+          <!-- 双图常驻：v-show 只切 display，避免大 webp 切换 src 时的解码延迟 -->
           <img
-            :src="isPlaying ? speakingAvatar : idleAvatar"
+            v-show="!isPlaying"
+            :src="idleAvatar"
+            class="avatar-image"
+            alt="Avatar"
+          />
+          <img
+            v-show="isPlaying"
+            :src="speakingAvatar"
             class="avatar-image"
             alt="Avatar"
           />
@@ -140,7 +148,7 @@
             v-model="settingsForm.wsUrl"
             placeholder="ws://192.168.112.254:8989/xiaozhi/v1/"
           />
-          <span class="settings-hint">留空则使用默认地址（254环境）</span>
+          <span class="settings-hint">留空走内置代理；支持自定义 ws:// 或 wss:// 地址（HTTPS 页面的 ws:// 可能被浏览器拦截）</span>
         </div>
         <div class="settings-field">
           <label>客户端 ID</label>
@@ -189,30 +197,68 @@
       v-model="showDebug"
       title="调试台"
       width="560px"
+      :fullscreen="debugFullscreen"
       :close-on-click-modal="false"
       class="debug-dialog"
+      custom-class="debug-dialog-inner"
     >
-      <div class="debug-form">
+      <div class="debug-form" :class="{ 'debug-form--fullscreen': debugFullscreen }">
         <div class="debug-toolbar">
           <ElSelect v-model="debugMode" size="small" style="width: 130px" @change="onDebugModeChange">
             <ElOption label="发送 WS" value="ws" />
             <ElOption label="Mock POI" value="poi" />
+            <ElOption label="TTS 合成" value="tts" />
           </ElSelect>
-          <ElButton size="small" @click="formatDebugJson">格式化</ElButton>
+          <ElButton v-if="debugMode !== 'tts'" size="small" @click="formatDebugJson">格式化</ElButton>
           <span v-if="debugError" class="debug-error">{{ debugError }}</span>
           <span v-else-if="debugMode === 'ws'" class="settings-hint">合法 JSON，直接通过 WS 发出</span>
-          <span v-else class="settings-hint">编辑后保存，MCP query_poi 将返回此数据</span>
+          <span v-else-if="debugMode === 'poi'" class="settings-hint">编辑后保存，MCP query_poi 将返回此数据</span>
+          <span v-else class="settings-hint">组装为 speak 请求发送，合成的音频自动下载为 WAV</span>
+          <button class="debug-fullscreen-btn" @click="debugFullscreen = !debugFullscreen" :title="debugFullscreen ? '退出全屏' : '全屏'">
+            <i class="mdi" :class="debugFullscreen ? 'mdi-fullscreen-exit' : 'mdi-fullscreen'"></i>
+          </button>
         </div>
-        <div ref="editorEl" class="debug-editor"></div>
+        <div v-if="debugMode === 'tts' && ttsStatus !== 'idle'" class="tts-progress-text">
+          <template v-if="ttsStatus === 'waiting'">已发送 speak 请求，等待服务端音频流…</template>
+          <template v-else-if="ttsStatus === 'receiving'">合成中：已接收 {{ ttsDurationText }} 音频 · {{ ttsFrames }} 帧</template>
+          <template v-else-if="ttsStatus === 'done'">完成：共 {{ ttsDurationText }}，已自动下载 {{ ttsFileName }}</template>
+          <template v-else-if="ttsStatus === 'error'">失败：{{ ttsError }}</template>
+        </div>
+        <ElInput
+          v-if="debugMode === 'tts'"
+          v-model="ttsText"
+          type="textarea"
+          :rows="10"
+          :maxlength="TTS_MAX_LENGTH"
+          show-word-limit
+          resize="vertical"
+          placeholder="输入要合成的文本，200 字以内"
+        />
+        <div v-show="debugMode !== 'tts'" ref="editorEl" class="debug-editor"></div>
       </div>
       <template #footer>
         <ElButton @click="showDebug = false">取消</ElButton>
-        <ElButton v-if="debugMode === 'ws'" type="primary" :disabled="!isConnected" @click="sendDebugJson"
-          >发送</ElButton
-        >
-        <ElButton v-else type="success" @click="saveMockPoi"
-          >保存</ElButton
-        >
+        <template v-if="debugMode === 'ws'">
+          <ElButton type="primary" :disabled="!isConnected" @click="sendDebugJson"
+            >发送</ElButton
+          >
+        </template>
+        <template v-else-if="debugMode === 'poi'">
+          <ElButton type="success" @click="saveMockPoi"
+            >保存</ElButton
+          >
+        </template>
+        <template v-else>
+          <ElButton v-if="ttsSynthesizing" type="danger" @click="ttsCancel"
+            >停止</ElButton
+          >
+          <ElButton v-if="ttsWavBlob && !ttsSynthesizing" type="success" @click="ttsDownload"
+            >下载 WAV</ElButton
+          >
+          <ElButton type="primary" :disabled="!isConnected || ttsSynthesizing" @click="startTts"
+            >开始合成</ElButton
+          >
+        </template>
       </template>
     </ElDialog>
   </div>
@@ -273,7 +319,23 @@ const {
   handleVoiceClick,
   handleSendText,
   sendRaw,
+  tts,
 } = useVoiceChat();
+
+// 调试台 TTS 合成
+const {
+  status: ttsStatus,
+  synthesizing: ttsSynthesizing,
+  errorMessage: ttsError,
+  framesReceived: ttsFrames,
+  durationSec: ttsDuration,
+  wavBlob: ttsWavBlob,
+  fileName: ttsFileName,
+  start: ttsStart,
+  cancel: ttsCancel,
+  download: ttsDownload,
+} = tts;
+const ttsDurationText = computed(() => ttsDuration.value.toFixed(1) + "s");
 
 const toggleMute = () => setMuted(!isMuted.value);
 
@@ -343,8 +405,16 @@ const DEFAULT_DEBUG_JSON = JSON.stringify(
 );
 const showDebug = ref(false);
 const debugError = ref("");
-const debugMode = ref<"ws" | "poi">("ws");
+const debugMode = ref<"ws" | "poi" | "tts">("ws");
+const debugFullscreen = ref(false);
 const editorEl = ref<HTMLElement | null>(null);
+
+// TTS 合成：纯文本输入，发送时组装为 speak 请求
+const TTS_TEXT_KEY = "xiaozhi_debug_tts_text";
+const TTS_MAX_LENGTH = 200;
+const DEFAULT_TTS_TEXT =
+  "关于我们：Bilakhia 集团为您带来世界畅销的医疗解决方案。Meril 成立于 2006 年，是一家总部位于印度的全球医疗器械公司，致力于创新、设计和开发新颖、临床相关且先进的医疗器械。作为一家导向标的医疗保健解决方案公司，我们的根本目标是致力于减轻人类痛苦并改善生活质量。为了实现这一目标，我们致力于研发、医疗技术制造创新、科学交流和现代化的分销渠道。";
+const ttsText = ref(localStorage.getItem(TTS_TEXT_KEY) || DEFAULT_TTS_TEXT);
 
 // CodeMirror 实例（非响应式，Vue 不需要追踪其内部状态）
 let editorView: EditorView | null = null;
@@ -376,6 +446,7 @@ const createEditor = () => {
     extensions: [
       basicSetup,
       json(),
+      EditorView.lineWrapping,
       themeCompartment.of(isDark.value ? oneDark : []),
       EditorView.theme({ "&": { height: "300px", fontSize: "13px" } }),
       // 粘贴后下一帧自动格式化（先让默认粘贴生效，再重排）
@@ -420,11 +491,11 @@ const getPoiText = () => {
   return JSON.stringify(DEFAULT_MOCK_POI, null, 2);
 };
 
-const onDebugModeChange = (mode: "ws" | "poi") => {
+const onDebugModeChange = (mode: "ws" | "poi" | "tts") => {
   debugError.value = "";
   if (mode === "poi") {
     setEditorText(getPoiText());
-  } else {
+  } else if (mode === "ws") {
     setEditorText(localStorage.getItem(DEBUG_JSON_KEY) || DEFAULT_DEBUG_JSON);
   }
 };
@@ -455,6 +526,28 @@ const sendDebugJson = () => {
   sendRaw(JSON.stringify(payload));
   localStorage.setItem(DEBUG_JSON_KEY, text);
   showDebug.value = false;
+};
+
+// TTS 合成：校验文本后组装 speak 请求发送，弹窗保持打开以展示合成进度
+const startTts = () => {
+  const text = ttsText.value.trim();
+  if (!text) {
+    debugError.value = "请输入要合成的文本";
+    return;
+  }
+  if (text.length > TTS_MAX_LENGTH) {
+    debugError.value = `文本超过 ${TTS_MAX_LENGTH} 字上限`;
+    return;
+  }
+  localStorage.setItem(TTS_TEXT_KEY, ttsText.value);
+  debugError.value = "";
+  ttsStart({
+    session_id: "",
+    type: "speak",
+    text: ttsText.value,
+    request_id: "abc123",
+    auto_listen: false,
+  });
 };
 
 onBeforeUnmount(() => {
@@ -489,4 +582,14 @@ onMounted(async () => {
 
 <style lang="scss" scoped>
 @use "@/views/IndexView.scss";
+</style>
+
+<style lang="scss">
+.debug-dialog-inner.is-fullscreen {
+  overflow: hidden;
+
+  > .el-dialog__body {
+    overflow: hidden;
+  }
+}
 </style>
