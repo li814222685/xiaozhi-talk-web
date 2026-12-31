@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 
 SERVER="192.168.112.133"
 USER="root"
