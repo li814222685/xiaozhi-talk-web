@@ -46,11 +46,13 @@ export function useVoiceChat() {
           isPlaying.value = true;
           ttsFinished = false;
         }
+        isThinking.value = false;
         player.play(msg.data);
         break;
 
       case "stt":
         // 语音识别结果：文字输入已在本地添加，跳过服务端回显
+        if (isPlaying.value || isSpeaking.value) break;
         if (msg.text) {
           if (pendingTextSend) {
             pendingTextSend = false;
@@ -65,6 +67,7 @@ export function useVoiceChat() {
 
       case "tts":
         if (msg.state === "start") {
+          listening = false;
           player.resume();
           ttsFinished = false;
           isThinking.value = false;
@@ -110,24 +113,25 @@ export function useVoiceChat() {
     try {
       await recorder.start(
         (buffer) => {
+          if (!listening || isThinking.value || isPlaying.value || isSpeaking.value) return;
           ws.send(buffer);
         },
         () => {
-          isThinking.value = false;
+          if (isThinking.value || isPlaying.value || isSpeaking.value) return;
           if (!listening) {
             ws.startListen("manual");
             listening = true;
           }
+          isThinking.value = false;
         },
         () => {
-          if (listening) {
-            isThinking.value = true;
-            ws.stopListen();
-            listening = false;
-          }
+          if (!listening || isPlaying.value || isSpeaking.value) return;
+          isThinking.value = true;
+          ws.stopListen();
+          listening = false;
         }
       );
-      if (!listening) {
+      if (!listening && !isThinking.value && !isPlaying.value && !isSpeaking.value) {
         ws.startListen("manual");
         listening = true;
       }

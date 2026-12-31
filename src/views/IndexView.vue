@@ -56,13 +56,13 @@
           <div class="avatar-container">
             <!-- 双图常驻：v-show 只切 display，避免大 webp 切换 src 时的解码延迟 -->
             <img
-              v-show="!isPlaying"
+              v-show="!isAvatarSpeaking"
               :src="idleAvatar"
               class="avatar-image"
               :alt="agentName"
             />
             <img
-              v-show="isPlaying"
+              v-show="isAvatarSpeaking"
               :src="speakingAvatar"
               class="avatar-image"
               :alt="`${agentName}正在说话`"
@@ -576,6 +576,23 @@ const runMenuAction = (action: "settings" | "theme" | "mute" | "fullscreen" | "s
   if (action === "debug") openDebug();
 };
 
+const isAvatarSpeaking = ref(false);
+let avatarSpeakingTimer: ReturnType<typeof setTimeout> | null = null;
+watch([isPlaying, isSpeaking], ([playing, speaking]) => {
+  if (avatarSpeakingTimer) {
+    clearTimeout(avatarSpeakingTimer);
+    avatarSpeakingTimer = null;
+  }
+  if (playing || speaking) {
+    isAvatarSpeaking.value = true;
+    return;
+  }
+  avatarSpeakingTimer = setTimeout(() => {
+    isAvatarSpeaking.value = false;
+    avatarSpeakingTimer = null;
+  }, 600);
+}, { immediate: true });
+
 // 布局 A：本地唤醒监听与 ASR / TTS 轮流占用麦克风
 const wakeState = ref<"idle" | "preparing" | "listening" | "paused" | "error">("idle");
 const wakeModelLoaded = ref(false);
@@ -869,6 +886,7 @@ const startTts = () => {
 };
 
 onBeforeUnmount(() => {
+  if (avatarSpeakingTimer) clearTimeout(avatarSpeakingTimer);
   editorView?.destroy();
   editorView = null;
   wakeSdk?.destroy();
