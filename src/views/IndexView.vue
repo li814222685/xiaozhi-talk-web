@@ -335,6 +335,7 @@ import "element-plus/es/components/option/style/css";
 import "element-plus/es/components/button/style/css";
 import "element-plus/es/components/switch/style/css";
 import "element-plus/es/components/message/style/css";
+import "element-plus/theme-chalk/dark/css-vars.css";
 
 // 暗色模式
 const isDark = useDark({
@@ -344,6 +345,9 @@ const isDark = useDark({
   valueLight: "light",
   storageKey: "xiaozhi-theme",
 });
+watch(isDark, (dark) => {
+  document.documentElement.classList.toggle("dark", dark);
+}, { immediate: true });
 // 全屏 & 剪贴板
 const { isFullscreen, toggle } = useFullscreen();
 const { copy } = useClipboard();
@@ -574,6 +578,7 @@ const runMenuAction = (action: "settings" | "theme" | "mute" | "fullscreen" | "s
 
 // 布局 A：本地唤醒监听与 ASR / TTS 轮流占用麦克风
 const wakeState = ref<"idle" | "preparing" | "listening" | "paused" | "error">("idle");
+const wakeModelLoaded = ref(false);
 const wakeError = ref("");
 const wakeConnecting = ref(false);
 const connectionText = computed(() => {
@@ -628,7 +633,8 @@ const wakeStatusText = computed(() => {
   if (isSpeaking.value || isPlaying.value) return "正在播报…";
   if (isRecording.value) return "正在听你说…";
   if (wakeConnecting.value) return "正在连接智能体…";
-  if (wakeState.value === "preparing") return "正在加载本地唤醒模型…";
+  if (wakeState.value === "preparing")
+    return wakeModelLoaded.value ? "正在恢复唤醒监听…" : "正在加载本地唤醒模型…";
   if (wakeState.value === "listening") return `说“${wakeWordName.value}”唤醒我`;
   if (wakeState.value === "paused") return "唤醒已暂停";
   if (wakeState.value === "error") return "唤醒暂不可用，可切换布局 B";
@@ -672,11 +678,13 @@ const ensureWakeListening = async () => {
         wakeState.value = "error";
       });
       await wakeSdk.prepare();
+      wakeModelLoaded.value = true;
     }
     if (layout.value !== "auto" || !wakeEnabled.value || showSettings.value || isRecording.value || isPlaying.value || isThinking.value || isSpeaking.value) {
       return;
     }
     await wakeSdk.start();
+    wakeModelLoaded.value = true;
     wakeState.value = "listening";
   } catch (error) {
     wakeError.value = error instanceof Error ? error.message : "无法开启麦克风或唤醒模型";
