@@ -11,7 +11,10 @@ import type { ServerMessage } from "@/types/messages";
 export function useVoiceChat() {
   const isRecording = ref(false);
   const isPlaying = ref(false);
+  const isThinking = ref(false);
+  const isSpeaking = ref(false);
   let ttsFinished = false;
+  let listening = false;
   let endedTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingTextSend = false; // 标记是否刚发送了文字消息，用于忽略服务端 stt 回显
 
@@ -55,6 +58,8 @@ export function useVoiceChat() {
             chat.addUserMessage(msg.text);
             chat.startWaiting();
           }
+          isThinking.value = true;
+          isSpeaking.value = false;
         }
         break;
 
@@ -62,8 +67,12 @@ export function useVoiceChat() {
         if (msg.state === "start") {
           player.resume();
           ttsFinished = false;
+          isThinking.value = false;
+          isSpeaking.value = true;
         } else if (msg.state === "stop") {
           ttsFinished = true;
+          isThinking.value = false;
+          isSpeaking.value = false;
           chat.finishAssistantMessage();
           // 音频链路不可用（如 HTTP IP 部署下 AudioWorklet 受限）时，
           // onEnded 回调永远不会触发，需超时兜底恢复闭嘴状态
@@ -84,6 +93,8 @@ export function useVoiceChat() {
         chat.startAssistantMessage("[错误] " + errorText);
         chat.finishAssistantMessage();
         isPlaying.value = false;
+        isThinking.value = false;
+        isSpeaking.value = false;
         player.stop();
         break;
       }
@@ -94,22 +105,49 @@ export function useVoiceChat() {
   const startRecording = async () => {
     if (isRecording.value) return;
 
+    isThinking.value = false;
+    isSpeaking.value = false;
     try {
-      await recorder.start((buffer) => {
-        ws.send(buffer);
-      });
-      ws.startListen("auto");
+      await recorder.start(
+        (buffer) => {
+          ws.send(buffer);
+        },
+        () => {
+          isThinking.value = false;
+          if (!listening) {
+            ws.startListen("manual");
+            listening = true;
+          }
+        },
+        () => {
+          if (listening) {
+            isThinking.value = true;
+            ws.stopListen();
+            listening = false;
+          }
+        }
+      );
+      if (!listening) {
+        ws.startListen("manual");
+        listening = true;
+      }
       isRecording.value = true;
-    } catch {
-      // getUserMedia 被拒绝
+    } catch (error) {
+      console.error("[VoiceChat] 录音或 VAD 初始化失败:", error);
     }
   };
 
-  // 停止录音：关闭麦克风（auto 模式无需发 stop，服务端 VAD 自动处理）
+  // 停止录音：同时关闭本地采集与服务端监听，避免下轮对话时服务端仍等待旧会话音频
   const stopRecording = () => {
     if (!isRecording.value) return;
     recorder.stop();
+    if (listening) {
+      ws.stopListen();
+      listening = false;
+    }
     isRecording.value = false;
+    isThinking.value = false;
+    isSpeaking.value = false;
   };
 
   // 麦克风按钮点击：录音/停止录音
@@ -132,6 +170,7 @@ export function useVoiceChat() {
       player.stop();
       chat.finishAssistantMessage();
       isPlaying.value = false;
+      isSpeaking.value = false;
       ttsFinished = false;
       if (endedTimer) {
         clearTimeout(endedTimer);
@@ -143,6 +182,8 @@ export function useVoiceChat() {
     chat.addUserMessage(text.trim());
     chat.startWaiting();
     pendingTextSend = true;
+    isThinking.value = true;
+    isSpeaking.value = false;
     ws.sendText(text.trim());
   };
 
@@ -157,30 +198,35 @@ export function useVoiceChat() {
     }, 1500);
   };
 
-  // 初始化：注册消息监听、初始化播放器、建立 WebSocket 连接
-  const init = async () => {
-    ws.onMessage(handleMessage);
-    // 音频初始化失败（如 HTTP 部署下 AudioWorklet 受限）不能阻断
-    // WebSocket 连接，否则没有音频帧流入，动画永远不会切换
-    await player.init().catch((err) => {
-      console.warn("[VoiceChat] 音频初始化失败，仅支持文字对话:", err);
-    });
-    // 音频队列播放完毕时判断是否恢复状态
-    player.onEnded(() => {
-      if (ttsFinished) {
-        isPlaying.value = false;
-        // TTS 播放完毕，自动开启下一轮监听
-        ws.startListen("auto");
-      } else {
-        // 未收到 tts stop，启动超时兜底（1.5s 内无新音频则恢复）
-        scheduleEndTimeout();
-      }
-    });
-    ws.connect(getWsUrl());
+  let initPromise: Promise<void> | null = null;
+
+  // 只在需要对话时初始化：消息监听和播放器注册一次，WebSocket 连接可延后到首次唤醒
+  const init = () => {
+    if (initPromise) return initPromise;
+    initPromise = (async () => {
+      ws.onMessage(handleMessage);
+      // 音频初始化失败不能阻断 WebSocket 连接，否则没有音频帧流入，动画不会切换
+      await player.init().catch((err) => {
+        console.warn("[VoiceChat] 音频初始化失败，仅支持文字对话:", err);
+      });
+      player.onEnded(() => {
+        if (ttsFinished) {
+          isPlaying.value = false;
+        } else {
+          scheduleEndTimeout();
+        }
+      });
+      ws.connect(getWsUrl());
+    })();
+    return initPromise;
   };
 
   const reconnect = () => {
-    ws.reconnect();
+    if (initPromise) {
+      ws.reconnect();
+      return;
+    }
+    return init();
   };
 
   // 组件卸载时清理所有资源
@@ -195,6 +241,8 @@ export function useVoiceChat() {
     isReady: ws.isReady,
     isRecording,
     isPlaying,
+    isThinking,
+    isSpeaking,
     isMuted: player.isMuted,
     setMuted: player.setMuted,
     isTyping: chat.isTyping,
@@ -204,6 +252,7 @@ export function useVoiceChat() {
     disconnect: ws.disconnect,
     handleVoiceClick,
     handleSendText,
+    resumeAudio: player.resume,
     // 调试用：直接向 WS 发送原始字符串，不进对话列表
     sendRaw: ws.send,
     // 调试台 TTS 合成：发送 speak 请求并录制音频流为 WAV

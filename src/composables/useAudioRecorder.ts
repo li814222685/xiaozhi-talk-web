@@ -1,32 +1,56 @@
-// 音频录制 — 麦克风采集 PCM，通过 WebCodecs AudioEncoder 编码为 Opus 后输出
+// 音频录制 — Silero VAD 门控后的 PCM，通过 WebCodecs AudioEncoder 编码为 Opus 后输出
 import { ref } from "vue";
 import { tryOnScopeDispose } from "@vueuse/core";
+import { MicVAD, type RealTimeVADOptions } from "@ricky0123/vad-web";
+
+const VAD_THRESHOLD = 0.5;
+
+const createOrtConfig = async () => {
+  const response = await fetch("/ort/ort-wasm-simd-threaded.js");
+  if (!response.ok) throw new Error("无法加载 VAD WebAssembly 运行时");
+  const source = await response.text();
+  const url = URL.createObjectURL(new Blob([source], { type: "application/javascript" }));
+  const config: RealTimeVADOptions["ortConfig"] = (ort) => {
+    ort.env.wasm.numThreads = 1;
+    ort.env.wasm.wasmPaths = {
+      mjs: url,
+      wasm: "/ort/ort-wasm-simd-threaded.wasm",
+    };
+  };
+  return { url, config };
+};
 
 export function useAudioRecorder() {
   const isRecording = ref(false);
 
   let audioContext: AudioContext | null = null;
   let mediaStream: MediaStream | null = null;
-  let workletNode: AudioWorkletNode | null = null;
   let encoder: AudioEncoder | null = null;
-  let timestamp = 0; // 编码器时间戳（微秒）
+  let vad: MicVAD | null = null;
+  let timestamp = 0;
+  let speechActive = false;
 
-  // 开始录音，编码后的 Opus 帧通过 onFrame 回调输出
-  const start = async (onFrame: (buffer: ArrayBuffer) => void) => {
+  const start = async (
+    onFrame: (buffer: ArrayBuffer) => void,
+    onSpeechStart?: () => void,
+    onSpeechEnd?: () => void
+  ) => {
     if (isRecording.value) return;
 
+    timestamp = 0;
+    speechActive = false;
     audioContext = new AudioContext({ sampleRate: 16000 });
 
     mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
+        autoGainControl: false,
         sampleRate: 16000,
         channelCount: 1,
       },
     });
 
-    // 创建 Opus 编码器（浏览器原生 WebCodecs）
     encoder = new AudioEncoder({
       output: (chunk) => {
         const buf = new ArrayBuffer(chunk.byteLength);
@@ -41,28 +65,11 @@ export function useAudioRecorder() {
       sampleRate: 16000,
       numberOfChannels: 1,
       bitrate: 16000,
+      opus: { frameDuration: 60000 },
     });
 
-    timestamp = 0;
-
-    if (!audioContext.audioWorklet) {
-      console.error("[AudioRecorder] AudioWorklet 不可用，需要 HTTPS 或 localhost 环境");
-      return;
-    }
-
-    await audioContext.audioWorklet.addModule("/audio-processor.js");
-
-    workletNode = new AudioWorkletNode(audioContext, "audio-processor");
-    const source = audioContext.createMediaStreamSource(mediaStream);
-    source.connect(workletNode);
-    workletNode.connect(audioContext.destination);
-
-    // 接收 worklet 发来的 960 samples PCM 帧，送入编码器
-    workletNode.port.onmessage = (e) => {
-      if (!isRecording.value || !encoder || encoder.state !== "configured")
-        return;
-
-      const pcmData = e.data as Float32Array;
+    const encodePcm = (pcmData: Float32Array) => {
+      if (!isRecording.value || !encoder || encoder.state !== "configured") return;
       const audioData = new AudioData({
         format: "f32-planar",
         sampleRate: 16000,
@@ -71,27 +78,67 @@ export function useAudioRecorder() {
         timestamp,
         data: pcmData.buffer.slice(0) as ArrayBuffer,
       });
-
       encoder.encode(audioData);
       audioData.close();
-      // 递增时间戳（微秒），每帧 60ms = 60000μs
       timestamp += (pcmData.length / 16000) * 1_000_000;
     };
 
-    isRecording.value = true;
+    let mjsUrl = "";
+    try {
+      const loaded = await createOrtConfig();
+      mjsUrl = loaded.url;
+      vad = await MicVAD.new({
+        ortConfig: loaded.config,
+        audioContext,
+        getStream: async () => mediaStream!,
+        pauseStream: async (stream) => {
+          stream.getTracks().forEach((track) => track.stop());
+        },
+        resumeStream: async () => mediaStream!,
+        startOnLoad: false,
+        processorType: "auto",
+        baseAssetPath: "/vad/",
+        onnxWASMBasePath: "/ort/",
+        model: "legacy",
+        positiveSpeechThreshold: VAD_THRESHOLD,
+        negativeSpeechThreshold: 0.35,
+        redemptionMs: 450,
+        preSpeechPadMs: 180,
+        minSpeechMs: 200,
+        submitUserSpeechOnPause: false,
+        onSpeechStart: () => {
+          speechActive = true;
+          onSpeechStart?.();
+        },
+        onSpeechEnd: () => {
+          speechActive = false;
+          onSpeechEnd?.();
+        },
+        onSpeechRealStart: () => {},
+        onVADMisfire: () => {
+          speechActive = false;
+        },
+        onFrameProcessed: (probabilities, frame) => {
+          if (!speechActive && probabilities.isSpeech < VAD_THRESHOLD) return;
+          encodePcm(frame);
+        },
+      });
+      await vad.start();
+      isRecording.value = true;
+    } catch (error) {
+      stop();
+      throw error;
+    } finally {
+      if (mjsUrl) URL.revokeObjectURL(mjsUrl);
+    }
   };
 
-  // 停止录音，释放所有资源
   const stop = () => {
-    if (!isRecording.value) return;
+    const currentVad = vad;
+    vad = null;
+    if (currentVad) void currentVad.destroy().catch(() => {});
 
-    if (workletNode) {
-      workletNode.port.postMessage({ type: "reset" });
-      workletNode.disconnect();
-      workletNode = null;
-    }
-
-    if (encoder && encoder.state === "configured") {
+    if (encoder && encoder.state !== "closed") {
       encoder.close();
       encoder = null;
     }
@@ -102,11 +149,12 @@ export function useAudioRecorder() {
     }
 
     if (audioContext) {
-      audioContext.close();
+      void audioContext.close();
       audioContext = null;
     }
 
     timestamp = 0;
+    speechActive = false;
     isRecording.value = false;
   };
 
